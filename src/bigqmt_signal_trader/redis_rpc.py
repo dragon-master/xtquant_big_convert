@@ -1765,7 +1765,11 @@ class BigQmtRpcHandlers:
         handler = getattr(self.market_data, method, None)
         if handler is None:
             raise NotImplementedError("market data method is not available: %s" % method)
-        return handler(**dict(params or {}))
+        market_params = dict(params or {})
+        # Account routing metadata belongs to the RPC layer.
+        market_params.pop("account_id", None)
+        market_params.pop("account_type", None)
+        return handler(**market_params)
 
     def _handle_get_positions(self, params):
         return self.position_provider.get_positions(self._request_account_id(params))

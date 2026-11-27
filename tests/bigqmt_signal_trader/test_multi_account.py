@@ -25,6 +25,7 @@ from bigqmt_signal_trader.multi_account import (
     MultiAccountRpcServiceManager,
     build_multi_account_rpc_service,
 )
+from bigqmt_signal_trader.redis_rpc import BigQmtRpcHandlers
 
 
 # ---------------------------------------------------------------------------
@@ -51,6 +52,30 @@ class SecondaryHandlersProxyTest(unittest.TestCase):
         proxy = SecondaryHandlersProxy(handlers, "FUTURE_ACCT")
         proxy.handle("ping")
         handlers.handle.assert_called_once_with("ping", {"account_id": "FUTURE_ACCT"})
+
+    def test_secondary_market_queries_use_only_market_arguments(self):
+        market = types.SimpleNamespace(
+            get_stock_list_in_sector=lambda sector_name: [sector_name],
+            get_option_list=lambda undl_code, dedate: [undl_code, dedate],
+            get_option_detail_data=lambda stockcode: {"stockcode": stockcode},
+        )
+        positions = mock.Mock()
+        positions.get_positions.return_value = {}
+        handlers = BigQmtRpcHandlers("STOCK_ACCT", market, positions)
+        proxy = SecondaryHandlersProxy(handlers, "OPTION_ACCT")
+
+        cases = (
+            ("get_stock_list_in_sector", {"sector_name": "上证50"}, ["上证50"]),
+            ("get_option_list", {"undl_code": "510300.SH", "dedate": ""}, ["510300.SH", ""]),
+            ("get_option_detail_data", {"stockcode": "10000001.SHO", "account_type": "STOCK_OPTION"},
+             {"stockcode": "10000001.SHO"}),
+        )
+        for method, params, expected in cases:
+            with self.subTest(method=method):
+                self.assertEqual(proxy.handle(method, params), expected)
+
+        self.assertEqual(proxy.handle("get_positions"), {})
+        positions.get_positions.assert_called_once_with("OPTION_ACCT")
 
     def test_delegates_attribute_access(self):
         handlers = types.SimpleNamespace(account_id="PRIMARY", order_gateway=None)
