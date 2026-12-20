@@ -13,10 +13,17 @@
   download_jobs / full_tick_cache 关
   （这两个需要 redis）。
 
-用法：python tools/build_pipe_single_file_flat.py，产物在
+用法：python tools/build_pipe_single_file_flat.py [--pure-ascii]，产物在
 src/BIGQMT_DRYRUN_PIPE_FLAT_ALL_IN_ONE.py（或用 BIGQMT_BUILD_OUT 指定）。
+传 --pure-ascii 或设 BIGQMT_PURE_ASCII=1 可输出纯 7-bit ASCII 产物
+（代码中文字符串转义为 \\uXXXX，注释剔除非 ASCII），避免国金 2.0.8 等
+自动加密 .py 的终端在 GBK/UTF-8 编码往返中破坏多字节字符（如 0xfe）。
 """
+import argparse
+import ast
+import io
 import os
+import tokenize
 
 import build_single_file as bsf
 import build_no_redis_single_file_flat as flat
@@ -131,7 +138,94 @@ assert "transport=pipe" in PIPE_TEMPLATE and '"transport": "pipe",' in PIPE_TEMP
     "template replacements did not land"
 
 
-def main():
+_FSTRING_MIDDLE = getattr(tokenize, "FSTRING_MIDDLE", None)
+
+
+def _escape_non_ascii_chars(text):
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if code < 128:
+            out.append(ch)
+        elif code <= 0xFFFF:
+            out.append("\\u%04x" % code)
+        else:
+            out.append("\\U%08x" % code)
+    return "".join(out)
+
+
+def _escape_non_ascii_string_token(tok_str):
+    if all(ord(ch) < 128 for ch in tok_str):
+        return tok_str
+    quote_idx = 0
+    while quote_idx < len(tok_str) and tok_str[quote_idx] not in ("'", '"'):
+        quote_idx += 1
+    prefix = tok_str[:quote_idx].lower()
+    if "r" in prefix or "b" in prefix:
+        original_val = ast.literal_eval(tok_str)
+        escaped = ascii(original_val)
+    else:
+        escaped = _escape_non_ascii_chars(tok_str)
+    if "f" not in prefix:
+        original_val = ast.literal_eval(tok_str)
+        if ast.literal_eval(escaped) != original_val:
+            raise ValueError("Escaped string mismatch for token: %r" % (tok_str,))
+    escaped.encode("ascii")
+    return escaped
+
+
+def to_pure_ascii_python(source_text):
+    """Convert Python source to 100% 7-bit ASCII preserving runtime string values."""
+    if all(ord(ch) < 128 for ch in source_text):
+        return source_text
+    lines = source_text.splitlines(keepends=True)
+    line_offsets = [0]
+    for line in lines:
+        line_offsets.append(line_offsets[-1] + len(line))
+
+    replacements = []
+    for tok in tokenize.generate_tokens(io.StringIO(source_text).readline):
+        if not any(ord(ch) > 127 for ch in tok.string):
+            continue
+        start_abs = line_offsets[tok.start[0] - 1] + tok.start[1]
+        end_abs = line_offsets[tok.end[0] - 1] + tok.end[1]
+        if tok.type == tokenize.STRING:
+            replacements.append((start_abs, end_abs, _escape_non_ascii_string_token(tok.string)))
+        elif _FSTRING_MIDDLE is not None and tok.type == _FSTRING_MIDDLE:
+            replacements.append((start_abs, end_abs, _escape_non_ascii_chars(tok.string)))
+        elif tok.type == tokenize.COMMENT:
+            ascii_comment = "".join(ch if ord(ch) < 128 else " " for ch in tok.string).rstrip()
+            if not ascii_comment.startswith("#"):
+                ascii_comment = "#"
+            replacements.append((start_abs, end_abs, ascii_comment))
+        else:
+            raise ValueError(
+                "Unsupported non-ASCII token %s at %s: %r"
+                % (tokenize.tok_name[tok.type], tok.start, tok.string)
+            )
+
+    parts = []
+    cursor = 0
+    for start_abs, end_abs, new_text in replacements:
+        parts.append(source_text[cursor:start_abs])
+        parts.append(new_text)
+        cursor = end_abs
+    parts.append(source_text[cursor:])
+    result = "".join(parts)
+    result.encode("ascii")
+    return result
+
+
+def _env_truthy(name):
+    value = str(os.environ.get(name) or "").strip().lower()
+    return value in ("1", "true", "yes", "on")
+
+
+def main(pure_ascii=None, out_path=None):
+    if pure_ascii is None:
+        pure_ascii = _env_truthy("BIGQMT_PURE_ASCII")
+    target_path = out_path or os.environ.get("BIGQMT_BUILD_OUT") or OUT_PATH
+
     top_dir, package_dir = bsf.resolve_source_dirs()
     sources = bsf.collect_package(package_dir, top_dir)
 
@@ -142,16 +236,47 @@ def main():
         with open(full, "rb") as f:
             extra[name] = f.read()
 
+    if pure_ascii:
+        sources = {
+            rel: to_pure_ascii_python(flat._decode(raw)).encode("ascii")
+            for rel, raw in sources.items()
+        }
+        extra = {
+            rel: to_pure_ascii_python(flat._decode(raw)).encode("ascii")
+            for rel, raw in extra.items()
+        }
+
     funcs_block = flat.module_funcs_block(sources, extra)
     template = PIPE_TEMPLATE.replace("__MODULE_FUNCS_BLOCK__", funcs_block)
+    if pure_ascii:
+        template = to_pure_ascii_python(template)
 
     total = sum(len(v) for v in sources.values()) + sum(len(v) for v in extra.values())
-    with open(OUT_PATH, "w", encoding="gbk", newline="\n") as f:
-        f.write(template)
-    print("WROTE %s" % OUT_PATH)
+    if pure_ascii:
+        with open(target_path, "w", encoding="ascii", newline="\r\n") as f:
+            f.write(template)
+    else:
+        with open(target_path, "w", encoding="gbk", newline="\n") as f:
+            f.write(template)
+    print("WROTE %s" % target_path)
     print("embedded files: %d package + %d top-level" % (len(sources), len(extra)))
-    print("embedded raw bytes: %d (flat real code, not string/base64)" % total)
+    mode = "pure-ascii flat real code" if pure_ascii else "flat real code, not string/base64"
+    print("embedded raw bytes: %d (%s)" % (total, mode))
+
+
+def _parse_cli(argv=None):
+    parser = argparse.ArgumentParser(description="Build BIGQMT_DRYRUN_PIPE_FLAT_ALL_IN_ONE.py")
+    parser.add_argument(
+        "--pure-ascii", action="store_true", default=None,
+        help="emit 100%% 7-bit ASCII output (escapes non-ASCII strings via \\uXXXX, strips non-ASCII comments)",
+    )
+    parser.add_argument(
+        "-o", "--output", default=None,
+        help="output path (defaults to BIGQMT_BUILD_OUT or src/BIGQMT_DRYRUN_PIPE_FLAT_ALL_IN_ONE.py)",
+    )
+    return parser.parse_args(argv)
 
 
 if __name__ == "__main__":
-    main()
+    _args = _parse_cli()
+    main(pure_ascii=_args.pure_ascii, out_path=_args.output)

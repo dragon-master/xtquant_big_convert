@@ -54,6 +54,12 @@ def pipe_events_path(name=DEFAULT_PIPE_NAME, account_id=""):
     return pipe_path(str(name or DEFAULT_PIPE_NAME) + "_events", account_id)
 
 
+def _encode_event_payload(topic, data):
+    return json.dumps(
+        {"topic": str(topic), "data": data},
+        ensure_ascii=False, default=str).encode("utf-8")
+
+
 class MultiAccountPipePushChannel(object):
     """Publish quotes to all accounts and execution events only to their owner."""
 
@@ -81,7 +87,20 @@ class MultiAccountPipePushChannel(object):
             if channel is not None:
                 channel.publish(topic, data)
             return
-        for channel in self.channels.values():
+        channels = list(self.channels.values())
+        if channels and all(isinstance(ch, PipeQuotePushChannel) for ch in channels):
+            active = []
+            for ch in channels:
+                items = ch._snapshot_subscribers()
+                if items:
+                    active.append((ch, items))
+            if not active:
+                return
+            payload = _encode_event_payload(topic, data)
+            for ch, items in active:
+                ch._write_payload(payload, items)
+            return
+        for channel in channels:
             channel.publish(topic, data)
 
     def stop(self):
@@ -157,15 +176,18 @@ class PipeQuotePushChannel(object):
             with self._sub_handles_lock:
                 self._sub_handles[handle] = threading.Lock()
 
-    def publish(self, topic, data):
+    def _snapshot_subscribers(self):
         if not self._running:
-            return
-        payload = json.dumps(
-            {"topic": str(topic), "data": data},
-            ensure_ascii=False, default=str).encode("utf-8")
-        dll, wintypes = self._dll()
+            return []
         with self._sub_handles_lock:
-            items = list(self._sub_handles.items())
+            return list(self._sub_handles.items())
+
+    def _write_payload(self, payload, items=None):
+        if items is None:
+            items = self._snapshot_subscribers()
+        if not items:
+            return
+        dll, wintypes = self._dll()
         dead = []
         for handle, lock in items:
             written = wintypes.DWORD()
@@ -176,6 +198,13 @@ class PipeQuotePushChannel(object):
                 dead.append(handle)
         for handle in dead:
             self._drop_handle(handle)
+
+    def publish(self, topic, data):
+        items = self._snapshot_subscribers()
+        if not items:
+            return
+        payload = _encode_event_payload(topic, data)
+        self._write_payload(payload, items)
 
     def _drop_handle(self, handle):
         dll, _ = self._dll()

@@ -147,3 +147,53 @@ def test_secondary_client_receives_its_execution_event_over_a_real_pipe():
     finally:
         client.stop()
         channel.stop()
+
+
+def test_multi_account_publish_skips_json_when_no_subscribers():
+    channel = MultiAccountPipePushChannel(["stock", "credit", "option"], pipe_name="idle")
+    for ch in channel.channels.values():
+        ch._running = True
+    with mock.patch(
+        "bigqmt_signal_trader.transports.pipe_push_channel.json.dumps",
+        side_effect=AssertionError("must not serialize when no account has subscribers"),
+    ):
+        channel.publish("SH,SZ", {"000001.SZ": {"lastPrice": 11.7}})
+        channel.publish("exec:order", {"account_id": "stock", "order_sys_id": "S1"})
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows named pipes")
+def test_multi_account_publish_serializes_once_for_multiple_active_accounts():
+    import json as real_json
+
+    prefix = "bigqmt_events_once_" + uuid.uuid4().hex
+    channel = MultiAccountPipePushChannel(["stock", "credit", "idle"], pipe_name=prefix)
+    got_stock, got_credit = [], []
+    ev_stock, ev_credit = threading.Event(), threading.Event()
+    client_stock = PipeQuotePushChannel(connect_address=pipe_events_path(prefix, "stock"))
+    client_credit = PipeQuotePushChannel(connect_address=pipe_events_path(prefix, "credit"))
+    channel.start_publisher()
+    client_stock.start_subscriber(["SH,SZ"], lambda t, d: (got_stock.append(d), ev_stock.set()))
+    client_credit.start_subscriber(["SH,SZ"], lambda t, d: (got_credit.append(d), ev_credit.set()))
+    try:
+        deadline = time.monotonic() + 3.0
+        while (channel.channels["stock"].publisher_subscriber_count() < 1
+               or channel.channels["credit"].publisher_subscriber_count() < 1) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert channel.channels["stock"].publisher_subscriber_count() == 1
+        assert channel.channels["credit"].publisher_subscriber_count() == 1
+        assert channel.channels["idle"].publisher_subscriber_count() == 0
+
+        with mock.patch(
+            "bigqmt_signal_trader.transports.pipe_push_channel.json.dumps",
+            wraps=real_json.dumps,
+        ) as dumps_spy:
+            payload_data = {"000001.SZ": {"lastPrice": 11.7}}
+            channel.publish("SH,SZ", payload_data)
+            assert dumps_spy.call_count == 1
+        assert ev_stock.wait(2.0) and ev_credit.wait(2.0)
+        assert got_stock == [{"000001.SZ": {"lastPrice": 11.7}}]
+        assert got_credit == [{"000001.SZ": {"lastPrice": 11.7}}]
+    finally:
+        client_stock.stop()
+        client_credit.stop()
+        channel.stop()

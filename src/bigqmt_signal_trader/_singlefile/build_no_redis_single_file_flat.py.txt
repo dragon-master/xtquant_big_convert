@@ -555,6 +555,8 @@ def _load_local_config():
     # cells, __export_module__ and any stale same-named module a previous
     # strategy load may have left in the QMT process.
     account = _SHELL_CONFIG.get("BIGQMT_ACCOUNT_ID", "")
+    account_type = _SHELL_CONFIG.get("BIGQMT_ACCOUNT_TYPE", "STOCK")
+    account_type_map = dict(_SHELL_CONFIG.get("BIGQMT_ACCOUNT_TYPE_MAP") or {})
     redis_config = _SHELL_CONFIG.get("BIGQMT_REDIS_CONFIG", {})
     module = sys.modules.get("bigqmt_signal_trader_local_config")
     if module is None or not getattr(module, "__bigqmt_flat_builtin__", False):
@@ -562,6 +564,8 @@ def _load_local_config():
         module.__bigqmt_flat_builtin__ = True
         sys.modules["bigqmt_signal_trader_local_config"] = module
     module.BIGQMT_ACCOUNT_ID = account
+    module.BIGQMT_ACCOUNT_TYPE = account_type
+    module.BIGQMT_ACCOUNT_TYPE_MAP = account_type_map
     module.BIGQMT_REDIS_CONFIG = redis_config
     if not account:
         print("[bigqmt_shell] WARN local account config empty (shell account=%r)" % (_SHELL_CONFIG.get("BIGQMT_ACCOUNT_ID"),))

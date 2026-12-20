@@ -95,12 +95,19 @@ class PipePushChannelTest(unittest.TestCase):
         self.assertEqual(got_b, [{"n": 1}])
 
     def test_publish_with_no_subscribers_is_a_noop(self):
+        from unittest import mock
+
         path = _paths()
         server = PipeQuotePushChannel(bind_address=path)
         server.start_publisher()
         try:
-            # No subscriber at all: pub/sub semantics -- dropped, no error.
-            server.publish("exec:order", {"order_sys_id": "S1"})
+            # No subscriber at all: pub/sub semantics -- dropped before json.dumps.
+            with mock.patch(
+                "bigqmt_signal_trader.transports.pipe_push_channel.json.dumps",
+                side_effect=AssertionError("must not serialize when nobody subscribes"),
+            ):
+                server.publish("exec:order", {"order_sys_id": "S1"})
+                server.publish("SH,SZ", {"000001.SZ": {"lastPrice": 10.5}})
         finally:
             server.stop()
 
