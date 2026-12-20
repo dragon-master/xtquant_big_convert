@@ -203,6 +203,148 @@ class PipePushChannelTest(unittest.TestCase):
             pipe_events_path(None, ""),
             "\\\\.\\pipe\\bigqmt_rpc_events")
 
+    def test_server_filters_topics_before_serialization_and_write(self):
+        from unittest import mock
+
+        server, exec_client = _pair()
+        quote_client = PipeQuotePushChannel(connect_address=exec_client.connect_address)
+        exec_msgs, quote_msgs = [], []
+        exec_done, quote_done = threading.Event(), threading.Event()
+        exec_raw_reads, quote_raw_reads = [], []
+
+        orig_exec_read = exec_client._read_one_message
+        orig_quote_read = quote_client._read_one_message
+
+        def spy_exec_read(*args, **kwargs):
+            raw = orig_exec_read(*args, **kwargs)
+            if raw is not None:
+                exec_raw_reads.append(raw)
+            return raw
+
+        def spy_quote_read(*args, **kwargs):
+            raw = orig_quote_read(*args, **kwargs)
+            if raw is not None:
+                quote_raw_reads.append(raw)
+            return raw
+
+        exec_client._read_one_message = spy_exec_read
+        quote_client._read_one_message = spy_quote_read
+
+        exec_client.start_subscriber(
+            ["exec:order", "exec:trade"],
+            lambda t, d: (exec_msgs.append((t, d)), exec_done.set()),
+        )
+        quote_client.start_subscriber(
+            ["SH,SZ"],
+            lambda t, d: (quote_msgs.append((t, d)), quote_done.set()),
+        )
+        try:
+            deadline = time.time() + 3.0
+            while time.time() < deadline and server.publisher_subscriber_count() < 2:
+                time.sleep(0.02)
+            self.assertEqual(server.publisher_subscriber_count(), 2)
+            self.assertEqual(
+                sorted(server.publisher_subscriber_topics()),
+                [("SH,SZ",), ("exec:order", "exec:trade")],
+            )
+
+            # Unmatched topic must not even call json.dumps on the server.
+            with mock.patch(
+                "bigqmt_signal_trader.transports.pipe_push_channel.json.dumps",
+                side_effect=AssertionError("must skip serialization for unmatched topic"),
+            ):
+                server.publish("BJ", {"830799.BJ": {"lastPrice": 5.0}})
+
+            # Quote frame goes ONLY to quote_client; exec_client sees zero wire reads.
+            server.publish("SH,SZ", {"000001.SZ": {"lastPrice": 11.7}})
+            self.assertTrue(quote_done.wait(2.0), "quote_client did not receive SH,SZ")
+
+            # Exec frame goes ONLY to exec_client; quote_client sees zero extra wire reads.
+            server.publish("exec:order", {"order_sys_id": "S9"})
+            self.assertTrue(exec_done.wait(2.0), "exec_client did not receive exec:order")
+            time.sleep(0.1)
+        finally:
+            exec_client.stop()
+            quote_client.stop()
+            server.stop()
+
+        self.assertEqual(quote_msgs, [("SH,SZ", {"000001.SZ": {"lastPrice": 11.7}})])
+        self.assertEqual(exec_msgs, [("exec:order", {"order_sys_id": "S9"})])
+        self.assertEqual(len(quote_raw_reads), 1)
+        self.assertEqual(len(exec_raw_reads), 1)
+
+    def test_legacy_client_without_handshake_falls_back_to_wildcard(self):
+        path = _paths()
+        server = PipeQuotePushChannel(bind_address=path, handshake_timeout_seconds=0.05)
+        server.start_publisher()
+        client = PipeQuotePushChannel(connect_address=path)
+        client._send_handshake = False  # emulate old client that never writes
+        received = []
+        done = threading.Event()
+        client.start_subscriber(["exec:order"], lambda t, d: (received.append((t, d)), done.set()))
+        try:
+            deadline = time.time() + 3.0
+            while time.time() < deadline and server.publisher_subscriber_count() < 1:
+                time.sleep(0.02)
+            self.assertEqual(server.publisher_subscriber_topics(), [()])
+            server.publish("SH,SZ", {"000001.SZ": 1})
+            server.publish("exec:order", {"order_sys_id": "LEGACY1"})
+            self.assertTrue(done.wait(2.0), "legacy client did not receive exec:order")
+        finally:
+            client.stop()
+            server.stop()
+        self.assertEqual(received, [("exec:order", {"order_sys_id": "LEGACY1"})])
+
+    def test_new_client_works_against_legacy_server_ignoring_handshake(self):
+        path = _paths()
+        server = PipeQuotePushChannel(bind_address=path)
+        # Emulate an older server that never reads from the events pipe and
+        # registers every handle as wildcard immediately.
+        server._read_handshake_topics = lambda handle: (True, ())
+        server.start_publisher()
+        client = PipeQuotePushChannel(connect_address=path)
+        received = []
+        done = threading.Event()
+        client.start_subscriber(["exec:order"], lambda t, d: (received.append((t, d)), done.set()))
+        try:
+            deadline = time.time() + 3.0
+            while time.time() < deadline and server.publisher_subscriber_count() < 1:
+                time.sleep(0.02)
+            server.publish("SH,SZ", {"000001.SZ": 1})  # filtered locally by client
+            server.publish("exec:order", {"order_sys_id": "L1"})
+            self.assertTrue(done.wait(2.0), "new client failed against legacy server")
+        finally:
+            client.stop()
+            server.stop()
+        self.assertEqual(received, [("exec:order", {"order_sys_id": "L1"})])
+
+    def test_handshake_helpers_and_oversize_fallback(self):
+        from bigqmt_signal_trader.transports.pipe_push_channel import (
+            _encode_subscribe_handshake,
+            _normalize_topics,
+            _parse_subscribe_handshake,
+            _topic_matches,
+        )
+
+        self.assertEqual(_normalize_topics(None), ())
+        self.assertEqual(_normalize_topics([]), ())
+        self.assertEqual(_normalize_topics(["", "exec:order"]), ())
+        self.assertEqual(_normalize_topics(["b", "a", "a"]), ("a", "b"))
+
+        self.assertTrue(_topic_matches("anything", ()))
+        self.assertTrue(_topic_matches("exec:order", ("exec:",)))
+        self.assertFalse(_topic_matches("SH,SZ", ("exec:",)))
+
+        wire = _encode_subscribe_handshake(["exec:trade", "exec:order"])
+        self.assertEqual(_parse_subscribe_handshake(wire), ("exec:order", "exec:trade"))
+        self.assertIsNone(_parse_subscribe_handshake(b"not-json"))
+        self.assertIsNone(_parse_subscribe_handshake(b'{"op": "other", "topics": []}'))
+        self.assertIsNone(_parse_subscribe_handshake(b'{"op": "subscribe", "topics": "bad"}'))
+
+        huge_topics = ["T%05d" % i for i in range(15000)]
+        fallback_wire = _encode_subscribe_handshake(huge_topics)
+        self.assertEqual(_parse_subscribe_handshake(fallback_wire), ())
+
 
 if __name__ == "__main__":
     unittest.main()

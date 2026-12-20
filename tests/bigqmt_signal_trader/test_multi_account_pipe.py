@@ -197,3 +197,59 @@ def test_multi_account_publish_serializes_once_for_multiple_active_accounts():
         client_stock.stop()
         client_credit.stop()
         channel.stop()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows named pipes")
+def test_multi_account_topic_filter_skips_exec_only_account_for_quotes():
+    import json as real_json
+
+    prefix = "bigqmt_events_filter_" + uuid.uuid4().hex
+    channel = MultiAccountPipePushChannel(["stock", "credit", "idle"], pipe_name=prefix)
+    got_stock, got_credit = [], []
+    ev_stock, ev_credit = threading.Event(), threading.Event()
+    credit_raw_reads = []
+
+    client_stock = PipeQuotePushChannel(connect_address=pipe_events_path(prefix, "stock"))
+    client_credit = PipeQuotePushChannel(connect_address=pipe_events_path(prefix, "credit"))
+    orig_credit_read = client_credit._read_one_message
+
+    def spy_credit_read(*args, **kwargs):
+        raw = orig_credit_read(*args, **kwargs)
+        if raw is not None:
+            credit_raw_reads.append(raw)
+        return raw
+
+    client_credit._read_one_message = spy_credit_read
+    channel.start_publisher()
+    client_stock.start_subscriber(["SH,SZ"], lambda t, d: (got_stock.append(d), ev_stock.set()))
+    client_credit.start_subscriber(["exec:order"], lambda t, d: (got_credit.append(d), ev_credit.set()))
+    try:
+        deadline = time.monotonic() + 3.0
+        while (channel.channels["stock"].publisher_subscriber_count() < 1
+               or channel.channels["credit"].publisher_subscriber_count() < 1) and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        with mock.patch(
+            "bigqmt_signal_trader.transports.pipe_push_channel.json.dumps",
+            wraps=real_json.dumps,
+        ) as dumps_spy:
+            # Nobody subscribed to BJ -> 0 json.dumps calls.
+            channel.publish("BJ", {"830799.BJ": {"lastPrice": 5.0}})
+            assert dumps_spy.call_count == 0
+            # Only stock subscribed to SH,SZ -> 1 json.dumps call, credit pipe untouched.
+            channel.publish("SH,SZ", {"000001.SZ": {"lastPrice": 11.7}})
+            assert dumps_spy.call_count == 1
+
+        assert ev_stock.wait(2.0)
+        channel.publish("exec:order", {"account_id": "credit", "order_sys_id": "C1"})
+        assert ev_credit.wait(2.0)
+        time.sleep(0.1)
+
+        assert got_stock == [{"000001.SZ": {"lastPrice": 11.7}}]
+        assert got_credit == [{"account_id": "credit", "order_sys_id": "C1"}]
+        # Credit client only ever read the single exec:order frame from its pipe.
+        assert len(credit_raw_reads) == 1
+    finally:
+        client_stock.stop()
+        client_credit.stop()
+        channel.stop()
