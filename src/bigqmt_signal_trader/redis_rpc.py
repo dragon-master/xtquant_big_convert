@@ -557,6 +557,12 @@ def to_jsonable(value):
         return {str(key): to_jsonable(item) for key, item in value.items()}
     if isinstance(value, (list, tuple, set)):
         return [to_jsonable(item) for item in value]
+    # OrderSnapshot and TradeSnapshot are bridge-owned flat scalar models.
+    # Returning their shallow dict directly avoids recursively reflecting each
+    # field on QMT's adjust thread. The transport can serialize the resulting
+    # scalar dict with its C-backed JSON encoder when available.
+    if type(value).__name__ in {"OrderSnapshot", "TradeSnapshot"} and hasattr(value, "__dict__"):
+        return dict(vars(value))
     enum_value = getattr(value, "value", None)
     if isinstance(enum_value, (str, int, float, bool)):
         return enum_value

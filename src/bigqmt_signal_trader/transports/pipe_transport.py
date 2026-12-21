@@ -42,6 +42,11 @@ import time
 from .base import RpcTransport, TransportError, TransportTimeout
 from ..adapters.redis_common import decode_text
 
+try:
+    import orjson as _orjson
+except ImportError:  # pragma: no cover - bundled QMT Python may not ship it
+    _orjson = None
+
 
 log = logging.getLogger("bigqmt")
 
@@ -55,6 +60,12 @@ log = logging.getLogger("bigqmt")
 _SERVERS_LOCK = threading.RLock()
 _SERVERS_BY_PATH = {}
 _STOP_JOIN_SECONDS = 5.0
+
+
+def _encode_response(response):
+    if _orjson is not None:
+        return _orjson.dumps(response)
+    return json.dumps(response, ensure_ascii=False, default=str).encode("utf-8")
 
 
 DEFAULT_PIPE_NAME = "bigqmt_rpc"
@@ -582,8 +593,7 @@ class NamedPipeTransport(RpcTransport):
                                 "error": "%s: %s" % (exc.__class__.__name__, exc)}
                 if response is not None:
                     try:
-                        self._write(handle, json.dumps(
-                            response, ensure_ascii=False, default=str).encode("utf-8"))
+                        self._write(handle, _encode_response(response))
                     except Exception:
                         self._forget_drain_handle(handle)
                         break

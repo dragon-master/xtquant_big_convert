@@ -60,6 +60,11 @@ from .base import RpcTransport, TransportTimeout
 
 import json  # noqa: E402  (kept here so transport owns all wire encoding)
 
+try:
+    import orjson as _orjson
+except ImportError:  # pragma: no cover - bundled QMT Python may not ship it
+    _orjson = None
+
 
 REQUEST_CHANNEL_TEMPLATE = "bigqmt:rpc:req:{account_id}"
 REQUEST_QUEUE_TEMPLATE = "bigqmt:rpc:queue:{account_id}"
@@ -72,6 +77,12 @@ def _format(template, account_id, request_id):
     if not template:
         return ""
     return template.format(account_id=account_id, request_id=request_id)
+
+
+def _encode_response(response):
+    if _orjson is not None:
+        return _orjson.dumps(response).decode("utf-8")
+    return json.dumps(response, ensure_ascii=False)
 
 
 def _loads(raw_payload):
@@ -315,7 +326,7 @@ class RedisTransport(RpcTransport):
         """Fan out the response to reply_key/reply_list/reply_channel."""
         request_id = response.get("request_id") or request.get("request_id") or ""
         account_id = response.get("account_id") or request.get("account_id") or self.account_id
-        payload = json.dumps(response, ensure_ascii=False)
+        payload = _encode_response(response)
         ttl_seconds = int(request.get("ttl_seconds") or self.response_ttl_seconds)
         response_key = request.get("reply_key") or _format(
             self.response_key_template, account_id, request_id
