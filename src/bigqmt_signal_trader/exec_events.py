@@ -174,6 +174,27 @@ def _action_from_direction(direction):
     return ""
 
 
+_DATE_MIDNIGHT_CACHE = {}
+
+
+def _date_midnight_epoch(date_digits):
+    """Return local midnight Unix epoch for YYYYMMDD when DST-invariant, else None."""
+    cached = _DATE_MIDNIGHT_CACHE.get(date_digits)
+    if cached is not None:
+        return cached
+    try:
+        midnight = int(time.mktime(time.strptime(date_digits, "%Y%m%d")))
+    except ValueError:
+        return None
+    # Skip caching on the two DST-transition days per year in DST timezones.
+    if time.localtime(midnight).tm_isdst != time.localtime(midnight + 86399).tm_isdst:
+        return None
+    if len(_DATE_MIDNIGHT_CACHE) > 64:
+        _DATE_MIDNIGHT_CACHE.clear()
+    _DATE_MIDNIGHT_CACHE[date_digits] = midnight
+    return midnight
+
+
 def date_time_seconds(raw_date, raw_time):
     """Combine a QMT date + time pair into Unix seconds; 0 when unavailable.
 
@@ -190,8 +211,14 @@ def date_time_seconds(raw_date, raw_time):
         if value > 1e8:   # looks like an epoch, not HHMMSS
             return int(value)
 
-    date_digits = "".join(ch for ch in str(raw_date or "") if ch.isdigit())
-    time_digits = "".join(ch for ch in str(raw_time or "") if ch.isdigit())
+    if isinstance(raw_date, str) and len(raw_date) == 8 and raw_date.isdigit():
+        date_digits = raw_date
+    else:
+        date_digits = "".join(ch for ch in str(raw_date or "") if ch.isdigit())
+    if isinstance(raw_time, str) and len(raw_time) in (5, 6) and raw_time.isdigit():
+        time_digits = raw_time
+    else:
+        time_digits = "".join(ch for ch in str(raw_time or "") if ch.isdigit())
     # Time field carrying its own date ('YYYYMMDDHHMMSS' or the dashed form).
     if len(time_digits) >= 14:
         date_digits, time_digits = time_digits[:8], time_digits[8:14]
@@ -200,8 +227,16 @@ def date_time_seconds(raw_date, raw_time):
     if len(time_digits) == 5:  # QMT morning HHMMSS can omit the leading hour zero.
         time_digits = "0" + time_digits
     time_digits = (time_digits + "000000")[:6]  # pad to HHMMSS, drop ms
+    day_key = date_digits[:8]
+    midnight = _date_midnight_epoch(day_key)
+    if midnight is not None:
+        hh = int(time_digits[0:2])
+        mm = int(time_digits[2:4])
+        ss = int(time_digits[4:6])
+        if 0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59:
+            return midnight + hh * 3600 + mm * 60 + ss
     try:
-        parsed = time.strptime(date_digits[:8] + time_digits, "%Y%m%d%H%M%S")
+        parsed = time.strptime(day_key + time_digits, "%Y%m%d%H%M%S")
         return int(time.mktime(parsed))
     except ValueError:
         return 0

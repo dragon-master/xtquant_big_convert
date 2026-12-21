@@ -729,83 +729,130 @@ class BigQmtOrderGateway:
         rows = query(account_id, account_type, "ORDER", strategy_name) or []
         result = []
         account_type_code = self._account_type_code(account_id)
+        is_passthrough = bool(
+            account_type and str(account_type).upper() in PASSTHROUGH_ACCOUNT_TYPES
+        )
         name_cache = {}
+        code_cache = {}
+        ts_cache = {}
+        default_strategy = strategy_name or ""
+        _getattr = getattr
+        _buy = SignalAction.BUY.value
+        _sell = SignalAction.SELL.value
         for row in rows:
-            try:
-                stock_code = _full_code(
-                    _attr(row, ("m_strInstrumentID", "instrument_id", "stock_code")),
-                    _attr(row, ("m_strExchangeID", "exchange_id", "market")),
-                )
-            except Exception as exc:
-                skip_unparsable_row("ORDER", row, exc)
-                continue
+            inst = _getattr(row, "m_strInstrumentID", None)
+            if inst is None:
+                inst = _attr(row, ("instrument_id", "stock_code"))
+            exch = _getattr(row, "m_strExchangeID", None)
+            if exch is None:
+                exch = _attr(row, ("exchange_id", "market"))
+            code_key = (inst, exch)
+            stock_code = code_cache.get(code_key)
+            if stock_code is None:
+                try:
+                    stock_code = _full_code(inst, exch)
+                except Exception as exc:
+                    skip_unparsable_row("ORDER", row, exc)
+                    continue
+                code_cache[code_key] = stock_code
+            sysid = _getattr(row, "m_strOrderSysID", None)
+            if sysid is None:
+                sysid = _getattr(row, "order_sys_id", "")
+            remark_val = _getattr(row, "m_strRemark", None)
+            if remark_val is None:
+                user_oid = _attr(row, ("user_order_id", "remark"), "")
+                remark_str = _getattr(row, "remark", "")
+            else:
+                user_oid = remark_val
+                remark_str = remark_val
+            offset_flag = _getattr(row, "m_nOffsetFlag", None)
+            if offset_flag is None:
+                offset_flag = _getattr(row, "offset_flag", None)
+            op_type = _getattr(row, "m_nOpType", None)
+            if op_type is None:
+                op_type = _getattr(row, "op_type", None)
+            if is_passthrough:
+                action = _action_from_offset_flag(offset_flag or 0, op_type, account_type)
+            else:
+                action = _buy if int(offset_flag or 0) == 48 else _sell
+            vol = _getattr(row, "m_nVolumeTotalOriginal", None)
+            if vol is None:
+                vol = _getattr(row, "volume", 0)
+            traded_vol = _getattr(row, "m_nVolumeTraded", None)
+            if traded_vol is None:
+                traded_vol = _getattr(row, "traded_volume", 0)
+            status = _getattr(row, "m_nOrderStatus", None)
+            if status is None:
+                status = _getattr(row, "status", "")
+            price = _getattr(row, "m_dLimitPrice", None)
+            if price is None:
+                price = _attr(row, ("m_dPrice", "price"), 0.0)
+            raw_time = _getattr(row, "m_strInsertTime", None)
+            if raw_time is None:
+                raw_time = _attr(row, ("m_strOrderTime", "insert_time", "order_time"))
+            raw_date = _getattr(row, "m_strInsertDate", None)
+            if raw_date is None:
+                raw_date = _attr(row, ("m_strOrderDate", "insert_date", "order_date"))
+            if raw_time is None and raw_date is None:
+                _report_missing_order_time(row)
+                order_ts = 0
+            else:
+                ts_key = (raw_date, raw_time)
+                order_ts = ts_cache.get(ts_key)
+                if order_ts is None:
+                    order_ts = date_time_seconds(raw_date, raw_time)
+                    ts_cache[ts_key] = order_ts
+            status_msg = _getattr(row, "m_strCancelInfo", None)
+            if status_msg:
+                status_msg = str(status_msg).strip()
+            else:
+                status_msg = _status_message(row)
+            price_type = _getattr(row, "m_nOrderPriceType", None)
+            if price_type is None:
+                price_type = _getattr(row, "price_type", None)
+            traded_price = _getattr(row, "m_dTradedPrice", None)
+            if traded_price is None:
+                traded_price = _attr(row, ("traded_price", "avg_traded_price"), 0.0)
+            trade_amount = _getattr(row, "m_dTradeAmount", None)
+            if trade_amount is None:
+                trade_amount = _attr(row, ("trade_amount", "amount"), 0.0)
+            secu = _getattr(row, "m_strShareholderID", None)
+            if secu is None:
+                secu = _attr(row, ("m_strSecuAccount", "secu_account"), "")
+            direction = _getattr(row, "m_nDirection", None)
+            if direction is None:
+                direction = _getattr(row, "direction", None)
+            entrust_type = _getattr(row, "m_eEntrustType", None)
+            if entrust_type is None:
+                entrust_type = _getattr(row, "entrust_type", None)
+            opt_name = _getattr(row, "m_strOptName", None)
+            if opt_name is None:
+                opt_name = _getattr(row, "opt_name", "")
             result.append(
                 OrderSnapshot(
-                    order_sys_id=str(_attr(row, ("m_strOrderSysID", "order_sys_id"), "") or ""),
-                    user_order_id=str(_attr(row, ("m_strRemark", "user_order_id", "remark"), "") or ""),
+                    order_sys_id=str(sysid or ""),
+                    user_order_id=str(user_oid or ""),
                     stock_code=stock_code,
-                    action=_action_from_offset_flag(
-                        _attr(row, ("m_nOffsetFlag", "offset_flag"), 0),
-                        _attr(row, ("m_nOpType", "op_type"), None),
-                        self._resolve_account_type(account_id),
-                    ),
-                    volume=int(_attr(row, ("m_nVolumeTotalOriginal", "volume"), 0) or 0),
-                    traded_volume=int(_attr(row, ("m_nVolumeTraded", "traded_volume"), 0) or 0),
-                    status=str(_attr(row, ("m_nOrderStatus", "status"), "") or ""),
-                    # The trade builder has this fallback and orders did not:
-                    # a query filtered by strategy_name returned rows that all
-                    # passed the filter yet reported strategy_name="" (issue
-                    # #156 follow-up). When a filter is given, every row
-                    # belongs to it by construction.
-                    #
-                    # The row's own 报单来源 now counts as "the row said so"
-                    # (issue #174), so an unfiltered query names bridge-placed
-                    # orders instead of leaning on the identity store.
-                    strategy_name=_row_strategy_name(row) or strategy_name or "",
-                    price=float(_attr(row, ("m_dLimitPrice", "m_dPrice", "price"), 0.0) or 0.0),
-                    remark=str(_attr(row, ("m_strRemark", "remark"), "") or ""),
-                    order_time=_order_time_seconds(row),
-                    status_msg=_status_message(row),
-                    price_type=_attr(row, ("m_nOrderPriceType", "price_type")),
-                    traded_price=float(
-                        _attr(row, ("m_dTradedPrice", "traded_price", "avg_traded_price"), 0.0) or 0.0
-                    ),
-                    # 柜台自己给的成交金额 (issue #173). ccxt 的 order["cost"]
-                    # 要的就是它。以前只有 DEAL 行透出 amount, 所以拿委托的
-                    # cost 得按 order_sysid 聚合成交 (多一次 RPC), 或者自己
-                    # 拿 traded_price * traded_volume 去算。
-                    #
-                    # 实盘验过 (0.3.19, 当日 14 笔委托): trade_amount 与按
-                    # order_sysid 聚合的 DEAL 金额 14/14 逐笔相等。
-                    #
-                    # 注意 issue 里"分笔成交时成交均价舍入会差几分"这条,
-                    # 在这台终端上**没有复现**: m_dTradedPrice 不是两位小数,
-                    # 它带完整精度 (唯一一笔分价成交 55.14/55.13 报的是
-                    # 55.13666666666666), 所以估算值当天一分不差。取这个
-                    # 字段的理由是它是柜台的原值 -- 不依赖某台终端的
-                    # m_dTradedPrice 精度, 也不用多发一次 RPC。
-                    trade_amount=float(
-                        _attr(row, ("m_dTradeAmount", "trade_amount", "amount"), 0.0) or 0.0
-                    ),
-                    # MiniQMT XtOrder carries these and this bridge never sent
-                    # them, so every client saw AttributeError (issue #133).
+                    action=action,
+                    volume=int(vol or 0),
+                    traded_volume=int(traded_vol or 0),
+                    status=str(status or ""),
+                    strategy_name=_row_strategy_name(row) or default_strategy,
+                    price=float(price or 0.0),
+                    remark=str(remark_str or ""),
+                    order_time=order_ts,
+                    status_msg=status_msg,
+                    price_type=price_type,
+                    traded_price=float(traded_price or 0.0),
+                    trade_amount=float(trade_amount or 0.0),
                     account_type=account_type_code,
                     instrument_name=self._instrument_name(row, stock_code, name_cache),
-                    # 股东代码. MiniQMT's XtOrder has it; the ORDER rows this
-                    # terminal returns do not -- none of their 120 attributes
-                    # is a shareholder id. Kept so the field exists (a caller
-                    # reading it gets "" rather than AttributeError) and so a
-                    # broker whose QMT does supply it is picked up.
-                    secu_account=str(_attr(row, ("m_strShareholderID", "m_strSecuAccount",
-                                                 "secu_account"), "") or ""),
-                    offset_flag=_attr(row, ("m_nOffsetFlag", "offset_flag")),
-                    direction=_attr(row, ("m_nDirection", "direction")),
-                    # the terminal's own opType, for the client's order_type (#330)
-                    op_type=_attr(row, ("m_nOpType", "op_type")),
-                    # m_eEntrustType（54 融资/55 融券/57 信用普通）才是信用委托
-                    # 的可靠判别；m_nOpType 经 reporter 实盘数据证实分不出（#330 跟修）
-                    entrust_type=_attr(row, ("m_eEntrustType", "entrust_type")),
-                    opt_name=str(_attr(row, ("m_strOptName", "opt_name"), "") or ""),
+                    secu_account=str(secu or ""),
+                    offset_flag=offset_flag,
+                    direction=direction,
+                    op_type=op_type,
+                    entrust_type=entrust_type,
+                    opt_name=str(opt_name or ""),
                 )
             )
         return result
@@ -823,68 +870,107 @@ class BigQmtOrderGateway:
             rows = query(account_id, account_type, "DEAL") or []
         result = []
         account_type_code = self._account_type_code(account_id)
+        is_passthrough = bool(
+            account_type and str(account_type).upper() in PASSTHROUGH_ACCOUNT_TYPES
+        )
         name_cache = {}
+        code_cache = {}
+        ts_cache = {}
+        default_strategy = strategy_name or ""
+        _getattr = getattr
+        _buy = SignalAction.BUY.value
+        _sell = SignalAction.SELL.value
         for row in rows:
-            traded_at_raw = _attr(row, ("m_strTradeTime", "trade_time", "traded_at"), "")
-            try:
-                stock_code = _full_code(
-                    _attr(row, ("m_strInstrumentID", "instrument_id", "stock_code")),
-                    _attr(row, ("m_strExchangeID", "exchange_id", "market")),
-                )
-            except Exception as exc:
-                skip_unparsable_row("DEAL", row, exc)
-                continue
+            traded_at_raw = _getattr(row, "m_strTradeTime", None)
+            if traded_at_raw is None:
+                traded_at_raw = _attr(row, ("trade_time", "traded_at"), "")
+            inst = _getattr(row, "m_strInstrumentID", None)
+            if inst is None:
+                inst = _attr(row, ("instrument_id", "stock_code"))
+            exch = _getattr(row, "m_strExchangeID", None)
+            if exch is None:
+                exch = _attr(row, ("exchange_id", "market"))
+            code_key = (inst, exch)
+            stock_code = code_cache.get(code_key)
+            if stock_code is None:
+                try:
+                    stock_code = _full_code(inst, exch)
+                except Exception as exc:
+                    skip_unparsable_row("DEAL", row, exc)
+                    continue
+                code_cache[code_key] = stock_code
+            trade_id = _getattr(row, "m_strTradeID", None)
+            if trade_id is None:
+                trade_id = _getattr(row, "trade_id", "")
+            sysid = _getattr(row, "m_strOrderSysID", None)
+            if sysid is None:
+                sysid = _getattr(row, "order_sys_id", "")
+            offset_flag = _getattr(row, "m_nOffsetFlag", None)
+            if offset_flag is None:
+                offset_flag = _getattr(row, "offset_flag", None)
+            op_type = _getattr(row, "m_nOpType", None)
+            if op_type is None:
+                op_type = _getattr(row, "op_type", None)
+            if is_passthrough:
+                action = _action_from_offset_flag(offset_flag or 0, op_type, account_type)
+            else:
+                action = _buy if int(offset_flag or 0) == 48 else _sell
+            vol = _getattr(row, "m_nVolume", None)
+            if vol is None:
+                vol = _getattr(row, "volume", 0)
+            price = _getattr(row, "m_dPrice", None)
+            if price is None:
+                price = _attr(row, ("m_dTradePrice", "price"), 0.0)
+            user_oid = _getattr(row, "m_strRemark", None)
+            if user_oid is None:
+                user_oid = _attr(row, ("user_order_id", "remark"), "")
+            amount = _getattr(row, "m_dTradeAmount", None)
+            if amount is None:
+                amount = _getattr(row, "amount", 0.0)
+            raw_date = _getattr(row, "m_strTradeDate", None)
+            if raw_date is None:
+                raw_date = _attr(row, ("trade_date", "m_strDealDate"))
+            ts_key = (raw_date, traded_at_raw)
+            traded_ts = ts_cache.get(ts_key)
+            if traded_ts is None:
+                traded_ts = date_time_seconds(raw_date, traded_at_raw)
+                ts_cache[ts_key] = traded_ts
+            secu = _getattr(row, "m_strShareholderID", None)
+            if secu is None:
+                secu = _attr(row, ("m_strSecuAccount", "secu_account"), "")
+            commission = _first_nonzero(
+                row, ("m_dComssion", "m_dCommission", "commission"))
+            direction = _getattr(row, "m_nDirection", None)
+            if direction is None:
+                direction = _getattr(row, "direction", None)
+            entrust_type = _getattr(row, "m_eEntrustType", None)
+            if entrust_type is None:
+                entrust_type = _getattr(row, "entrust_type", None)
+            opt_name = _getattr(row, "m_strOptName", None)
+            if opt_name is None:
+                opt_name = _getattr(row, "opt_name", "")
             result.append(
                 TradeSnapshot(
-                    trade_id=str(_attr(row, ("m_strTradeID", "trade_id"), "") or ""),
-                    order_sys_id=str(_attr(row, ("m_strOrderSysID", "order_sys_id"), "") or ""),
+                    trade_id=str(trade_id or ""),
+                    order_sys_id=str(sysid or ""),
                     stock_code=stock_code,
-                    action=_action_from_offset_flag(
-                        _attr(row, ("m_nOffsetFlag", "offset_flag"), 0),
-                        _attr(row, ("m_nOpType", "op_type"), None),
-                        self._resolve_account_type(account_id),
-                    ),
-                    volume=int(_attr(row, ("m_nVolume", "volume"), 0) or 0),
-                    price=float(_attr(row, ("m_dPrice", "m_dTradePrice", "price"), 0.0) or 0.0),
+                    action=action,
+                    volume=int(vol or 0),
+                    price=float(price or 0.0),
                     traded_at=str(traded_at_raw or ""),
-                    user_order_id=str(_attr(row, ("m_strRemark", "user_order_id", "remark"), "") or ""),
-                    # 官方 Deal 字段: m_dTradeAmount 成交额; m_strTradeDate+
-                    # m_strTradeTime 合成 Unix 秒; 策略名来自查询过滤参数。
-                    amount=float(_attr(row, ("m_dTradeAmount", "amount"), 0.0) or 0.0),
-                    # The row's own strategy name first. m_strStrategyName is
-                    # genuinely absent here -- but the name is not: it comes
-                    # back in 报单来源 (m_strSource), which is passorder's
-                    # strategyName argument (issue #174, and #154 measured it).
-                    # Reading only m_strStrategyName is why this field answered
-                    # "" for everything (issue #133).
-                    #
-                    # The filter is the fallback: when one IS given every row
-                    # belongs to it by construction. For orders this bridge
-                    # submitted with no filter, the RPC layer still backstops
-                    # from the identity store.
-                    strategy_name=_row_strategy_name(row) or strategy_name or "",
-                    traded_time=date_time_seconds(
-                        _attr(row, ("m_strTradeDate", "trade_date", "m_strDealDate")),
-                        traded_at_raw,
-                    ),
+                    user_order_id=str(user_oid or ""),
+                    amount=float(amount or 0.0),
+                    strategy_name=_row_strategy_name(row) or default_strategy,
+                    traded_time=traded_ts,
                     account_type=account_type_code,
                     instrument_name=self._instrument_name(row, stock_code, name_cache),
-                    secu_account=str(_attr(row, ("m_strShareholderID", "m_strSecuAccount",
-                                                 "secu_account"), "") or ""),
-                    # XtTrade.commission 手续费. A live DEAL row carries BOTH
-                    # m_dComssion (QMT's own misspelling) and m_dCommission, so
-                    # first-non-None would stop at whichever comes first even
-                    # when it is the 0.0 one. Take the first non-zero instead.
-                    commission=_first_nonzero(
-                        row, ("m_dComssion", "m_dCommission", "commission")),
-                    offset_flag=_attr(row, ("m_nOffsetFlag", "offset_flag")),
-                    direction=_attr(row, ("m_nDirection", "direction")),
-                    # the terminal's own opType, for the client's order_type (#330)
-                    op_type=_attr(row, ("m_nOpType", "op_type")),
-                    # m_eEntrustType（54 融资/55 融券/57 信用普通）才是信用委托
-                    # 的可靠判别；m_nOpType 经 reporter 实盘数据证实分不出（#330 跟修）
-                    entrust_type=_attr(row, ("m_eEntrustType", "entrust_type")),
-                    opt_name=str(_attr(row, ("m_strOptName", "opt_name"), "") or ""),
+                    secu_account=str(secu or ""),
+                    commission=commission,
+                    offset_flag=offset_flag,
+                    direction=direction,
+                    op_type=op_type,
+                    entrust_type=entrust_type,
+                    opt_name=str(opt_name or ""),
                 )
             )
         return result

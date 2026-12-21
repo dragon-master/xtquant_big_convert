@@ -64,8 +64,20 @@ _STOP_JOIN_SECONDS = 5.0
 
 def _encode_response(response):
     if _orjson is not None:
-        return _orjson.dumps(response)
+        try:
+            return _orjson.dumps(response, default=str)
+        except (TypeError, ValueError):
+            pass
     return json.dumps(response, ensure_ascii=False, default=str).encode("utf-8")
+
+
+def _decode_payload(raw):
+    if _orjson is not None:
+        try:
+            return _orjson.loads(raw)
+        except Exception:
+            pass
+    return json.loads(decode_text(raw))
 
 
 DEFAULT_PIPE_NAME = "bigqmt_rpc"
@@ -365,7 +377,7 @@ class NamedPipeTransport(RpcTransport):
             pass
 
     def send_request(self, request, timeout_seconds):
-        payload = json.dumps(request, ensure_ascii=False, default=str).encode("utf-8")
+        payload = _encode_response(request)
         try:
             self._write(self._client_handle(), payload)
         except TransportError:
@@ -375,8 +387,8 @@ class NamedPipeTransport(RpcTransport):
             # that is the #195 class of bug. The caller decides on those.
             self._drop_client_handle()
             self._write(self._client_handle(), payload)
-        response = json.loads(decode_text(
-            self._read_with_watchdog(self._client_handle(), timeout_seconds)))
+        response = _decode_payload(
+            self._read_with_watchdog(self._client_handle(), timeout_seconds))
         # 串线核对（#436）：服务端延迟应答按句柄值写回，连接关闭后该值可能
         # 已被回收给新连接——旧应答可能落到本连接上。请求与响应的
         # request_id 不一致就是拿到了别人的应答；此时本连接已被污染，丢弃
@@ -520,7 +532,7 @@ class NamedPipeTransport(RpcTransport):
                     # loop) or by stop(). Not a close -- a real close raises.
                     continue
                 try:
-                    request = json.loads(decode_text(raw))
+                    request = _decode_payload(raw)
                 except Exception:
                     return
                 # Remember which outbox to answer on. send_response reads it
@@ -574,7 +586,7 @@ class NamedPipeTransport(RpcTransport):
                 if not raw:
                     break
                 try:
-                    request = json.loads(decode_text(raw))
+                    request = _decode_payload(raw)
                 except Exception:
                     self._forget_drain_handle(handle)
                     break
@@ -624,7 +636,7 @@ class NamedPipeTransport(RpcTransport):
         handle = (request or {}).get("_pipe_handle")
         if handle is None:
             raise TransportError("no pipe handle on the request to reply to")
-        payload = json.dumps(response, ensure_ascii=False, default=str).encode("utf-8")
+        payload = _encode_response(response)
         outbox = (request or {}).get("_pipe_outbox")
         if outbox is None:
             # drain 模式：没有工作线程，adjust 线程是唯一的读者也是唯一的写者，

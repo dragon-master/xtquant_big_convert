@@ -81,8 +81,11 @@ def _format(template, account_id, request_id):
 
 def _encode_response(response):
     if _orjson is not None:
-        return _orjson.dumps(response).decode("utf-8")
-    return json.dumps(response, ensure_ascii=False)
+        try:
+            return _orjson.dumps(response, default=str).decode("utf-8")
+        except (TypeError, ValueError):
+            pass
+    return json.dumps(response, ensure_ascii=False, default=str)
 
 
 def _loads(raw_payload):

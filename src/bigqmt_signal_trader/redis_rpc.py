@@ -472,6 +472,22 @@ def to_jsonable(value):
         return {str(key): to_jsonable(item) for key, item in value.items()}
     if kind is list:
         return [to_jsonable(item) for item in value]
+    # OrderSnapshot and TradeSnapshot are bridge-owned flat scalar models.
+    # Converting them here skips pandas/numpy/dataclass probing while keeping
+    # NaN/Inf -> None and non-scalar field semantics identical to the slow path.
+    if kind.__name__ in ("OrderSnapshot", "TradeSnapshot"):
+        out = {}
+        for key, item in vars(value).items():
+            if key.startswith("_"):
+                continue
+            item_type = type(item)
+            if item is None or item_type is str or item_type is int or item_type is bool:
+                out[key] = item
+            elif item_type is float:
+                out[key] = None if (math.isnan(item) or math.isinf(item)) else item
+            else:
+                out[key] = to_jsonable(item)
+        return out
 
     value = _maybe_scalar(value)
     if value is None or isinstance(value, (str, int, float, bool)):
@@ -557,12 +573,6 @@ def to_jsonable(value):
         return {str(key): to_jsonable(item) for key, item in value.items()}
     if isinstance(value, (list, tuple, set)):
         return [to_jsonable(item) for item in value]
-    # OrderSnapshot and TradeSnapshot are bridge-owned flat scalar models.
-    # Returning their shallow dict directly avoids recursively reflecting each
-    # field on QMT's adjust thread. The transport can serialize the resulting
-    # scalar dict with its C-backed JSON encoder when available.
-    if type(value).__name__ in {"OrderSnapshot", "TradeSnapshot"} and hasattr(value, "__dict__"):
-        return dict(vars(value))
     enum_value = getattr(value, "value", None)
     if isinstance(enum_value, (str, int, float, bool)):
         return enum_value

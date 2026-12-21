@@ -7,10 +7,9 @@ from ..models import AssetSnapshot, PositionSnapshot, PositionStatisticsSnapshot
 
 def _attr(obj, names, default=None):
     for name in names:
-        if hasattr(obj, name):
-            value = getattr(obj, name)
-            if value is not None:
-                return value
+        value = getattr(obj, name, None)
+        if value is not None:
+            return value
     return default
 
 

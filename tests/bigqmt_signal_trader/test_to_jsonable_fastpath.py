@@ -165,5 +165,75 @@ class ExactTypeGuardTest(unittest.TestCase):
         self.assertEqual(to_jsonable(Weird(1.0)), 42.0)
 
 
+class SnapshotAndTransportFastpathTest(unittest.TestCase):
+    def test_order_and_trade_snapshots_convert_nan_and_enum(self):
+        from bigqmt_signal_trader.models import OrderSnapshot, SignalAction, TradeSnapshot
+
+        order = OrderSnapshot(
+            order_sys_id="1001",
+            user_order_id="tag-1",
+            stock_code="600000.SH",
+            action=SignalAction.BUY,
+            volume=100,
+            traded_volume=100,
+            status="56",
+            price=float("nan"),
+            traded_price=float("inf"),
+        )
+        order._internal = "skip"
+        data = to_jsonable(order)
+        self.assertEqual(data["action"], "BUY")
+        self.assertIsNone(data["price"])
+        self.assertIsNone(data["traded_price"])
+        self.assertNotIn("_internal", data)
+
+        trade = TradeSnapshot(
+            trade_id="T1",
+            order_sys_id="1001",
+            stock_code="600000.SH",
+            action=SignalAction.SELL,
+            volume=100,
+            price=float("nan"),
+        )
+        tdata = to_jsonable(trade)
+        self.assertEqual(tdata["action"], "SELL")
+        self.assertIsNone(tdata["price"])
+
+    def test_transport_encode_response_falls_back_for_non_native_types(self):
+        from bigqmt_signal_trader.transports.pipe_transport import _encode_response as pipe_encode
+        from bigqmt_signal_trader.transports.redis_transport import _encode_response as redis_encode
+
+        class CustomObj(object):
+            def __str__(self):
+                return "custom-value"
+
+        for payload in (
+            {"big": 1 << 70},
+            {"tags": {1, 2}},
+            {"obj": CustomObj()},
+        ):
+            pipe_bytes = pipe_encode(payload)
+            self.assertIsInstance(pipe_bytes, bytes)
+            self.assertIsInstance(json.loads(pipe_bytes.decode("utf-8")), dict)
+            redis_str = redis_encode(payload)
+            self.assertIsInstance(redis_str, str)
+            self.assertIsInstance(json.loads(redis_str), dict)
+
+    def test_date_time_seconds_fastpath_matches_strptime(self):
+        import time as _time
+        from bigqmt_signal_trader.exec_events import date_time_seconds
+
+        cases = [
+            ("20261221", "93015", "20261221093015"),
+            ("20261221", "093015", "20261221093015"),
+            ("2026-12-21", "14:57:03", "20261221145703"),
+            ("20261221", "130000", "20261221130000"),
+        ]
+        for raw_d, raw_t, canonical in cases:
+            expected = int(_time.mktime(_time.strptime(canonical, "%Y%m%d%H%M%S")))
+            self.assertEqual(date_time_seconds(raw_d, raw_t), expected)
+        self.assertEqual(date_time_seconds("20261221", "259999"), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
